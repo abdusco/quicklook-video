@@ -410,9 +410,9 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
             videoView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
 
             hudView.centerXAnchor.constraint(equalTo: rootView.centerXAnchor),
-            hudView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor, constant: -16),
-            hudView.leadingAnchor.constraint(greaterThanOrEqualTo: rootView.leadingAnchor, constant: 20),
-            hudView.trailingAnchor.constraint(lessThanOrEqualTo: rootView.trailingAnchor, constant: -20),
+            hudView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor, constant: -12),
+            hudView.leadingAnchor.constraint(greaterThanOrEqualTo: rootView.leadingAnchor, constant: 12),
+            hudView.trailingAnchor.constraint(lessThanOrEqualTo: rootView.trailingAnchor, constant: -12),
             hudView.widthAnchor.constraint(lessThanOrEqualToConstant: 640),
             hudView.heightAnchor.constraint(equalToConstant: 40),
         ])
@@ -424,9 +424,31 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
         self.view = rootView
     }
 
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        updateHUDLayoutForWidth(view.bounds.width)
+    }
+
     override func viewDidAppear() {
         super.viewDidAppear()
         configureAncestorRecognizers()
+        updateHUDLayoutForWidth(view.bounds.width)
+    }
+
+    private func updateHUDLayoutForWidth(_ width: CGFloat) {
+        let showVolumeSlider = width >= 380
+        let showDuration = width >= 290
+        let showCurrentTime = width >= 220
+
+        if volumeSlider.isHidden == showVolumeSlider {
+            volumeSlider.isHidden = !showVolumeSlider
+        }
+        if durationLabel.isHidden == showDuration {
+            durationLabel.isHidden = !showDuration
+        }
+        if currentTimeLabel.isHidden == showCurrentTime {
+            currentTimeLabel.isHidden = !showCurrentTime
+        }
     }
 
     override func viewDidDisappear() {
@@ -574,6 +596,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
         scrubber = JumpSlider(value: 0, minValue: 0, maxValue: 1, target: nil, action: nil)
         scrubber.controlSize = .small
         scrubber.translatesAutoresizingMaskIntoConstraints = false
+        scrubber.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         scrubber.onDragBegan = { [weak self] target in
             self?.handleScrubBegan(target)
         }
@@ -593,6 +616,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
         )
         volumeSlider.controlSize = .small
         volumeSlider.translatesAutoresizingMaskIntoConstraints = false
+        volumeSlider.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         volumeSlider.onDragBegan = { [weak self] val in
             self?.isAdjustingVolume = true
             self?.setAncestorRecognizersEnabled(false)
@@ -622,9 +646,17 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 8
+        stack.detachesHiddenViews = true
         stack.setCustomSpacing(4, after: muteButton)
         stack.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 12)
         stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let volumeWidth = volumeSlider.widthAnchor.constraint(equalToConstant: 68)
+        volumeWidth.priority = .defaultHigh
+        let currentTimeMinWidth = currentTimeLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 38)
+        currentTimeMinWidth.priority = .defaultHigh
+        let durationMinWidth = durationLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 38)
+        durationMinWidth.priority = .defaultHigh
 
         container.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -637,9 +669,9 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
             playPauseButton.heightAnchor.constraint(equalToConstant: 26),
             muteButton.widthAnchor.constraint(equalToConstant: 24),
             muteButton.heightAnchor.constraint(equalToConstant: 26),
-            volumeSlider.widthAnchor.constraint(equalToConstant: 68),
-            currentTimeLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 42),
-            durationLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 42),
+            volumeWidth,
+            currentTimeMinWidth,
+            durationMinWidth,
         ])
 
         updateVolumeIcon()
@@ -665,8 +697,8 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
         label.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         label.textColor = NSColor.white.withAlphaComponent(0.85)
         label.alignment = alignment
-        label.setContentHuggingPriority(.required, for: .horizontal)
-        label.setContentCompressionResistancePriority(.required, for: .horizontal)
+        label.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        label.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         return label
     }
 
