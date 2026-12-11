@@ -8,7 +8,9 @@ protocol MPVPlayerDelegate: AnyObject {
     func player(_ player: MPVPlayer, didUpdateTimePosition seconds: Double)
     func player(_ player: MPVPlayer, didUpdateDuration seconds: Double)
     func player(_ player: MPVPlayer, didUpdateMuted muted: Bool)
+    func player(_ player: MPVPlayer, didUpdateVolume volume: Double)
     func player(_ player: MPVPlayer, didUpdateEOF reached: Bool)
+    func player(_ player: MPVPlayer, didUpdateSeeking seeking: Bool)
     func player(_ player: MPVPlayer, didUpdateVideoSize size: CGSize)
 }
 
@@ -27,8 +29,9 @@ final class MPVPlayer {
     private var isMuted: Bool = false
     private var isEOF: Bool = false
 
-    init?(metalLayer: MetalLayer) {
+    init?(metalLayer: MetalLayer, initialVolume: Double = 50.0, initialMuted: Bool = false) {
         self.metalLayer = metalLayer
+        self.isMuted = initialMuted
 
         guard let handle = mpv_create() else {
             logger.error("mpv_create() returned nil")
@@ -38,11 +41,15 @@ final class MPVPlayer {
         var wid = Int64(Int(bitPattern: Unmanaged.passUnretained(metalLayer).toOpaque()))
         checkError(mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &wid), "wid")
 
+        let clampedVolume = min(max(initialVolume, 0), 100)
         let options: [(String, String)] = [
             ("vo", "gpu-next"),
             ("gpu-api", "vulkan"),
             ("gpu-context", "moltenvk"),
             ("hwdec", "videotoolbox"),
+            ("hr-seek-framedrop", "yes"),
+            ("volume", String(format: "%.1f", clampedVolume)),
+            ("mute", initialMuted ? "yes" : "no"),
             ("config", "no"),
             ("load-scripts", "no"),
             ("load-stats-overlay", "no"),
@@ -75,7 +82,9 @@ final class MPVPlayer {
         mpv_observe_property(handle, 0, "time-pos", MPV_FORMAT_DOUBLE)
         mpv_observe_property(handle, 0, "duration", MPV_FORMAT_DOUBLE)
         mpv_observe_property(handle, 0, "mute", MPV_FORMAT_FLAG)
+        mpv_observe_property(handle, 0, "volume", MPV_FORMAT_DOUBLE)
         mpv_observe_property(handle, 0, "eof-reached", MPV_FORMAT_FLAG)
+        mpv_observe_property(handle, 0, "seeking", MPV_FORMAT_FLAG)
         mpv_observe_property(handle, 0, "video-params/dw", MPV_FORMAT_DOUBLE)
         mpv_observe_property(handle, 0, "video-params/dh", MPV_FORMAT_DOUBLE)
 
@@ -98,7 +107,7 @@ final class MPVPlayer {
         isEOF = false
         lock.unlock()
 
-        command("loadfile", args: [url.path, "replace"])
+        commandAsync("loadfile", args: [url.path, "replace"])
         setFlag("pause", false)
     }
 
@@ -113,7 +122,7 @@ final class MPVPlayer {
         lock.unlock()
 
         if eof {
-            seek(to: 0, exact: true)
+            seek(to: 0, exact: false)
             setFlag("pause", false)
         } else {
             setFlag("pause", !paused)
@@ -121,6 +130,9 @@ final class MPVPlayer {
     }
 
     func setMuted(_ muted: Bool) {
+        lock.lock()
+        isMuted = muted
+        lock.unlock()
         setFlag("mute", muted)
     }
 
@@ -128,13 +140,18 @@ final class MPVPlayer {
         lock.lock()
         let muted = isMuted
         lock.unlock()
-        setFlag("mute", !muted)
+        setMuted(!muted)
+    }
+
+    func setVolume(_ volume: Double) {
+        let clamped = min(max(volume, 0), 100)
+        setDouble("volume", clamped)
     }
 
     func seek(to seconds: Double, exact: Bool) {
         let clamped = max(0, seconds)
         let mode = exact ? "absolute+exact" : "absolute+keyframes"
-        command("seek", args: [String(clamped), mode])
+        commandAsync("seek", args: [String(clamped), mode])
     }
 
     func shutdown() {
@@ -165,12 +182,24 @@ final class MPVPlayer {
             return
         }
         var value: CInt = flag ? 1 : 0
-        let status = mpv_set_property(handle, name, MPV_FORMAT_FLAG, &value)
+        let status = mpv_set_property_async(handle, 0, name, MPV_FORMAT_FLAG, &value)
         lock.unlock()
         checkError(status, "set \(name)")
     }
 
-    private func command(_ name: String, args: [String] = []) {
+    private func setDouble(_ name: String, _ number: Double) {
+        lock.lock()
+        guard let handle = mpv else {
+            lock.unlock()
+            return
+        }
+        var value = number
+        let status = mpv_set_property_async(handle, 0, name, MPV_FORMAT_DOUBLE, &value)
+        lock.unlock()
+        checkError(status, "set \(name)")
+    }
+
+    private func commandAsync(_ name: String, args: [String] = []) {
         lock.lock()
         guard let handle = mpv else {
             lock.unlock()
@@ -185,7 +214,7 @@ final class MPVPlayer {
             }
         }
 
-        let status = mpv_command(handle, &cArgs)
+        let status = mpv_command_async(handle, 0, &cArgs)
         lock.unlock()
         checkError(status, "command \(name)")
     }
@@ -262,6 +291,14 @@ final class MPVPlayer {
                     self.delegate?.player(self, didUpdateMuted: muted)
                 }
 
+            case "volume":
+                guard prop.format == MPV_FORMAT_DOUBLE, let valPtr = prop.data else { return }
+                let volume = valPtr.assumingMemoryBound(to: Double.self).pointee
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.delegate?.player(self, didUpdateVolume: volume)
+                }
+
             case "eof-reached":
                 guard prop.format == MPV_FORMAT_FLAG, let valPtr = prop.data else { return }
                 let eof = valPtr.assumingMemoryBound(to: CInt.self).pointee != 0
@@ -271,6 +308,14 @@ final class MPVPlayer {
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     self.delegate?.player(self, didUpdateEOF: eof)
+                }
+
+            case "seeking":
+                guard prop.format == MPV_FORMAT_FLAG, let valPtr = prop.data else { return }
+                let seeking = valPtr.assumingMemoryBound(to: CInt.self).pointee != 0
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.delegate?.player(self, didUpdateSeeking: seeking)
                 }
 
             case "video-params/dw":
@@ -285,6 +330,12 @@ final class MPVPlayer {
 
             default:
                 break
+            }
+
+        case MPV_EVENT_PLAYBACK_RESTART:
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.delegate?.player(self, didUpdateSeeking: false)
             }
 
         case MPV_EVENT_SHUTDOWN:

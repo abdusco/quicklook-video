@@ -2,6 +2,68 @@ import AppKit
 import QuartzCore
 import QuickLookUI
 
+private enum Prefs {
+    static let volumeKey = "savedVolume"
+    static let mutedKey = "savedMuted"
+    static let defaultVolume: Double = 50.0
+
+    static var volume: Double {
+        get {
+            guard let value = UserDefaults.standard.object(forKey: volumeKey) as? Double else {
+                return defaultVolume
+            }
+            return min(max(value, 0), 100)
+        }
+        set {
+            UserDefaults.standard.set(min(max(newValue, 0), 100), forKey: volumeKey)
+        }
+    }
+
+    static var muted: Bool {
+        get { UserDefaults.standard.bool(forKey: mutedKey) }
+        set { UserDefaults.standard.set(newValue, forKey: mutedKey) }
+    }
+}
+
+/// Slider that always jumps directly to the clicked track position and tracks
+/// press/drag/release explicitly without snapping or missed mouse-up events.
+private final class JumpSlider: NSSlider {
+    var onDragBegan: ((Double) -> Void)?
+    var onDragChanged: ((Double) -> Void)?
+    var onDragEnded: ((Double, Bool) -> Void)?
+
+    private func value(for windowPoint: NSPoint) -> Double {
+        let local = convert(windowPoint, from: nil)
+        let barRect = (cell as? NSSliderCell)?.barRect(flipped: isFlipped) ?? bounds
+        let width = max(barRect.width, 1)
+        let fraction = min(max((local.x - barRect.minX) / width, 0), 1)
+        return minValue + Double(fraction) * (maxValue - minValue)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        let startValue = value(for: event.locationInWindow)
+        doubleValue = startValue
+        onDragBegan?(startValue)
+
+        var didDrag = false
+        var latestValue = startValue
+
+        while let nextEvent = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            latestValue = value(for: nextEvent.locationInWindow)
+            doubleValue = latestValue
+            if nextEvent.type == .leftMouseDragged {
+                didDrag = true
+                onDragChanged?(latestValue)
+            } else if nextEvent.type == .leftMouseUp {
+                break
+            }
+        }
+
+        onDragEnded?(latestValue, didDrag)
+    }
+}
+
 /// Dedicated layer-backed NSView hosting our MetalLayer so AppKit controls
 /// overlay cleanly on top without colliding with MoltenVK presentation.
 private final class VideoCanvasView: NSView {
@@ -140,15 +202,24 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
     private var hudView: NSVisualEffectView!
     private var playPauseButton: NSButton!
     private var currentTimeLabel: NSTextField!
-    private var scrubber: NSSlider!
+    private var scrubber: JumpSlider!
     private var durationLabel: NSTextField!
     private var muteButton: NSButton!
+    private var volumeSlider: JumpSlider!
 
     private var player: MPVPlayer?
     private var duration: Double = 0
     private var isPaused: Bool = false
     private var isEOF: Bool = false
+    private var isMuted: Bool = Prefs.muted
+    private var currentVolume: Double = Prefs.volume
+    private var lastNonZeroVolume: Double = Prefs.volume > 0 ? Prefs.volume : Prefs.defaultVolume
     private var isScrubbing: Bool = false
+    private var isAdjustingVolume: Bool = false
+    private var lastSeekDispatchTime: CFAbsoluteTime = 0
+    private var lastSeekTarget: Double = -1
+    private var suppressTimeUpdatesUntil: CFAbsoluteTime = 0
+    private var isSeekInFlight: Bool = false
     private var hudHideTimer: Timer?
     private var pendingPreviewCompletion: ((Error?) -> Void)?
 
@@ -183,11 +254,11 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
             hudView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor, constant: -16),
             hudView.leadingAnchor.constraint(greaterThanOrEqualTo: rootView.leadingAnchor, constant: 20),
             hudView.trailingAnchor.constraint(lessThanOrEqualTo: rootView.trailingAnchor, constant: -20),
-            hudView.widthAnchor.constraint(lessThanOrEqualToConstant: 560),
+            hudView.widthAnchor.constraint(lessThanOrEqualToConstant: 640),
             hudView.heightAnchor.constraint(equalToConstant: 40),
         ])
 
-        let preferredHudWidth = hudView.widthAnchor.constraint(equalToConstant: 520)
+        let preferredHudWidth = hudView.widthAnchor.constraint(equalToConstant: 580)
         preferredHudWidth.priority = .defaultHigh
         preferredHudWidth.isActive = true
 
@@ -219,8 +290,22 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
             _ = self.view // triggers loadView() if needed
             self.videoView.updateDrawableSize()
 
+            let savedVolume = Prefs.volume
+            let savedMuted = Prefs.muted
+            self.currentVolume = savedVolume
+            self.isMuted = savedMuted
+            if savedVolume > 0 {
+                self.lastNonZeroVolume = savedVolume
+            }
+            self.volumeSlider.doubleValue = savedMuted ? 0 : savedVolume
+            self.updateVolumeIcon()
+
             if self.player == nil {
-                guard let mpvPlayer = MPVPlayer(metalLayer: self.videoView.metalLayer) else {
+                guard let mpvPlayer = MPVPlayer(
+                    metalLayer: self.videoView.metalLayer,
+                    initialVolume: savedVolume,
+                    initialMuted: savedMuted
+                ) else {
                     handler(NSError(
                         domain: "dev.abdus.quicklookvideo",
                         code: 1,
@@ -230,11 +315,16 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
                 }
                 mpvPlayer.delegate = self
                 self.player = mpvPlayer
+            } else {
+                self.player?.setVolume(savedVolume)
+                self.player?.setMuted(savedMuted)
             }
 
             self.duration = 0
             self.isEOF = false
             self.isScrubbing = false
+            self.isSeekInFlight = false
+            self.suppressTimeUpdatesUntil = 0
             self.scrubber.minValue = 0
             self.scrubber.maxValue = 1
             self.scrubber.doubleValue = 0
@@ -280,10 +370,43 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
         currentTimeLabel = makeTimeLabel(alignment: .right)
         durationLabel = makeTimeLabel(alignment: .left)
 
-        scrubber = NSSlider(value: 0, minValue: 0, maxValue: 1, target: self, action: #selector(scrubberChanged(_:)))
-        scrubber.isContinuous = true
+        scrubber = JumpSlider(value: 0, minValue: 0, maxValue: 1, target: nil, action: nil)
         scrubber.controlSize = .small
         scrubber.translatesAutoresizingMaskIntoConstraints = false
+        scrubber.onDragBegan = { [weak self] target in
+            self?.handleScrubBegan(target)
+        }
+        scrubber.onDragChanged = { [weak self] target in
+            self?.handleScrubChanged(target)
+        }
+        scrubber.onDragEnded = { [weak self] target, didDrag in
+            self?.handleScrubEnded(target, didDrag: didDrag)
+        }
+
+        volumeSlider = JumpSlider(
+            value: isMuted ? 0 : currentVolume,
+            minValue: 0,
+            maxValue: 100,
+            target: nil,
+            action: nil
+        )
+        volumeSlider.controlSize = .small
+        volumeSlider.translatesAutoresizingMaskIntoConstraints = false
+        volumeSlider.onDragBegan = { [weak self] val in
+            self?.isAdjustingVolume = true
+            self?.hudHideTimer?.invalidate()
+            self?.applyVolumeChange(val)
+        }
+        volumeSlider.onDragChanged = { [weak self] val in
+            self?.applyVolumeChange(val)
+        }
+        volumeSlider.onDragEnded = { [weak self] val, _ in
+            guard let self else { return }
+            self.applyVolumeChange(val)
+            self.isAdjustingVolume = false
+            self.persistAudioPrefs()
+            self.showHUDAndScheduleHide()
+        }
 
         let stack = NSStackView(views: [
             playPauseButton,
@@ -291,11 +414,13 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
             scrubber,
             durationLabel,
             muteButton,
+            volumeSlider,
         ])
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 8
-        stack.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
+        stack.setCustomSpacing(4, after: muteButton)
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 12)
         stack.translatesAutoresizingMaskIntoConstraints = false
 
         container.addSubview(stack)
@@ -307,12 +432,14 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
 
             playPauseButton.widthAnchor.constraint(equalToConstant: 26),
             playPauseButton.heightAnchor.constraint(equalToConstant: 26),
-            muteButton.widthAnchor.constraint(equalToConstant: 26),
+            muteButton.widthAnchor.constraint(equalToConstant: 24),
             muteButton.heightAnchor.constraint(equalToConstant: 26),
+            volumeSlider.widthAnchor.constraint(equalToConstant: 68),
             currentTimeLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 42),
             durationLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 42),
         ])
 
+        updateVolumeIcon()
         return container
     }
 
@@ -348,30 +475,88 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
     }
 
     @objc private func muteClicked() {
-        player?.toggleMute()
+        if isMuted || currentVolume <= 0 {
+            let restored = lastNonZeroVolume > 0 ? lastNonZeroVolume : Prefs.defaultVolume
+            currentVolume = restored
+            isMuted = false
+            player?.setVolume(restored)
+            player?.setMuted(false)
+            volumeSlider.doubleValue = restored
+        } else {
+            lastNonZeroVolume = currentVolume
+            isMuted = true
+            player?.setMuted(true)
+            volumeSlider.doubleValue = 0
+        }
+        updateVolumeIcon()
+        persistAudioPrefs()
         showHUDAndScheduleHide()
     }
 
-    @objc private func scrubberChanged(_ sender: NSSlider) {
-        guard duration > 0 else { return }
-        let targetTime = sender.doubleValue
-        currentTimeLabel.stringValue = formatTime(targetTime)
-
-        let eventType = NSApp.currentEvent?.type
-        switch eventType {
-        case .leftMouseDown, .leftMouseDragged:
-            isScrubbing = true
-            hudHideTimer?.invalidate()
-            player?.seek(to: targetTime, exact: false)
-        case .leftMouseUp:
-            isScrubbing = false
-            player?.seek(to: targetTime, exact: true)
-            showHUDAndScheduleHide()
-        default:
-            isScrubbing = false
-            player?.seek(to: targetTime, exact: true)
-            showHUDAndScheduleHide()
+    private func applyVolumeChange(_ value: Double) {
+        let clamped = min(max(value.rounded(), 0), 100)
+        currentVolume = clamped
+        if clamped > 0 {
+            lastNonZeroVolume = clamped
+            if isMuted {
+                isMuted = false
+                player?.setMuted(false)
+            }
+            player?.setVolume(clamped)
+        } else {
+            isMuted = true
+            player?.setVolume(0)
+            player?.setMuted(true)
         }
+        updateVolumeIcon()
+    }
+
+    private func persistAudioPrefs() {
+        Prefs.muted = isMuted
+        if currentVolume > 0 {
+            Prefs.volume = currentVolume
+        } else {
+            Prefs.volume = lastNonZeroVolume
+        }
+    }
+
+    private func handleScrubBegan(_ target: Double) {
+        guard duration > 0 else { return }
+        isScrubbing = true
+        hudHideTimer?.invalidate()
+        currentTimeLabel.stringValue = formatTime(target)
+        dispatchSeek(to: target, exact: duration < 15)
+    }
+
+    private func handleScrubChanged(_ target: Double) {
+        guard duration > 0 else { return }
+        currentTimeLabel.stringValue = formatTime(target)
+        let now = CFAbsoluteTimeGetCurrent()
+        if now - lastSeekDispatchTime >= 0.05 {
+            dispatchSeek(to: target, exact: false)
+        }
+    }
+
+    private func handleScrubEnded(_ target: Double, didDrag: Bool) {
+        guard duration > 0 else {
+            isScrubbing = false
+            return
+        }
+        currentTimeLabel.stringValue = formatTime(target)
+        if didDrag && abs(target - lastSeekTarget) > 0.05 {
+            dispatchSeek(to: target, exact: duration < 15)
+        }
+        isScrubbing = false
+        showHUDAndScheduleHide()
+    }
+
+    private func dispatchSeek(to target: Double, exact: Bool) {
+        let now = CFAbsoluteTimeGetCurrent()
+        lastSeekDispatchTime = now
+        lastSeekTarget = target
+        isSeekInFlight = true
+        suppressTimeUpdatesUntil = now + 0.6
+        player?.seek(to: target, exact: exact)
     }
 
     // MARK: - HUD visibility
@@ -387,10 +572,10 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
 
     private func scheduleHUDHide(delay: TimeInterval) {
         hudHideTimer?.invalidate()
-        guard !isPaused, !isEOF, !isScrubbing else { return }
+        guard !isPaused, !isEOF, !isScrubbing, !isAdjustingVolume else { return }
 
         hudHideTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
-            guard let self, !self.isPaused, !self.isEOF, !self.isScrubbing else { return }
+            guard let self, !self.isPaused, !self.isEOF, !self.isScrubbing, !self.isAdjustingVolume else { return }
             if let window = self.view.window {
                 let mouseInHUD = self.hudView.convert(window.mouseLocationOutsideOfEventStream, from: nil)
                 if self.hudView.bounds.contains(mouseInHUD) {
@@ -409,6 +594,20 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
         playPauseButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
     }
 
+    private func updateVolumeIcon() {
+        let symbol: String
+        if isMuted || currentVolume <= 0 {
+            symbol = "speaker.slash.fill"
+        } else if currentVolume < 34 {
+            symbol = "speaker.wave.1.fill"
+        } else if currentVolume < 67 {
+            symbol = "speaker.wave.2.fill"
+        } else {
+            symbol = "speaker.wave.3.fill"
+        }
+        muteButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+    }
+
     // MARK: - MPVPlayerDelegate
 
     func player(_ player: MPVPlayer, didUpdatePaused paused: Bool) {
@@ -423,6 +622,10 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
 
     func player(_ player: MPVPlayer, didUpdateTimePosition seconds: Double) {
         guard !isScrubbing else { return }
+        if isSeekInFlight && CFAbsoluteTimeGetCurrent() < suppressTimeUpdatesUntil {
+            return
+        }
+        isSeekInFlight = false
         currentTimeLabel.stringValue = formatTime(seconds)
         if duration > 0 {
             scrubber.doubleValue = min(max(seconds, 0), duration)
@@ -436,8 +639,22 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
     }
 
     func player(_ player: MPVPlayer, didUpdateMuted muted: Bool) {
-        let symbol = muted ? "speaker.slash.fill" : "speaker.wave.2.fill"
-        muteButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        guard !isAdjustingVolume else { return }
+        isMuted = muted
+        volumeSlider.doubleValue = muted ? 0 : currentVolume
+        updateVolumeIcon()
+    }
+
+    func player(_ player: MPVPlayer, didUpdateVolume volume: Double) {
+        guard !isAdjustingVolume else { return }
+        currentVolume = min(max(volume, 0), 100)
+        if currentVolume > 0 {
+            lastNonZeroVolume = currentVolume
+        }
+        if !isMuted {
+            volumeSlider.doubleValue = currentVolume
+        }
+        updateVolumeIcon()
     }
 
     func player(_ player: MPVPlayer, didUpdateEOF reached: Bool) {
@@ -445,6 +662,13 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
         updatePlayPauseIcon()
         if reached {
             showHUDAndScheduleHide()
+        }
+    }
+
+    func player(_ player: MPVPlayer, didUpdateSeeking seeking: Bool) {
+        if !seeking {
+            isSeekInFlight = false
+            suppressTimeUpdatesUntil = 0
         }
     }
 
