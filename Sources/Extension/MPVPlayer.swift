@@ -28,6 +28,7 @@ final class MPVPlayer {
     private var isPaused: Bool = false
     private var isMuted: Bool = false
     private var isEOF: Bool = false
+    private var seekStartTime: CFAbsoluteTime = 0
 
     init?(metalLayer: MetalLayer, initialVolume: Double = 50.0, initialMuted: Bool = false) {
         self.metalLayer = metalLayer
@@ -47,6 +48,7 @@ final class MPVPlayer {
             ("gpu-api", "vulkan"),
             ("gpu-context", "moltenvk"),
             ("hwdec", "videotoolbox"),
+            ("hr-seek", "no"),
             ("hr-seek-framedrop", "yes"),
             ("volume", String(format: "%.1f", clampedVolume)),
             ("mute", initialMuted ? "yes" : "no"),
@@ -151,6 +153,9 @@ final class MPVPlayer {
     func seek(to seconds: Double, exact: Bool) {
         let clamped = max(0, seconds)
         let mode = exact ? "absolute+exact" : "absolute+keyframes"
+        lock.lock()
+        seekStartTime = CFAbsoluteTimeGetCurrent()
+        lock.unlock()
         commandAsync("seek", args: [String(clamped), mode])
     }
 
@@ -333,6 +338,13 @@ final class MPVPlayer {
             }
 
         case MPV_EVENT_PLAYBACK_RESTART:
+            lock.lock()
+            let elapsedMs = seekStartTime > 0 ? (CFAbsoluteTimeGetCurrent() - seekStartTime) * 1000 : -1
+            seekStartTime = 0
+            lock.unlock()
+            if elapsedMs >= 0 {
+                logger.debug("seek completed in \(elapsedMs, format: .fixed(precision: 1)) ms")
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.delegate?.player(self, didUpdateSeeking: false)

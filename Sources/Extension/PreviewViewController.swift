@@ -1,4 +1,5 @@
 import AppKit
+import os.log
 import QuartzCore
 import QuickLookUI
 
@@ -25,12 +26,22 @@ private enum Prefs {
     }
 }
 
-/// Slider that always jumps directly to the clicked track position and tracks
-/// press/drag/release explicitly without snapping or missed mouse-up events.
+/// Slider that always jumps directly to the clicked track position using
+/// non-blocking responder tracking (`mouseDown` / `mouseDragged` / `mouseUp`)
+/// so AppKit flushes UI updates immediately without stalling in a modal loop
+/// inside Quick Look's remote view service.
 private final class JumpSlider: NSSlider {
     var onDragBegan: ((Double) -> Void)?
     var onDragChanged: ((Double) -> Void)?
     var onDragEnded: ((Double, Bool) -> Void)?
+
+    private let logger = Logger(subsystem: "dev.abdus.quicklookvideo", category: "ui")
+    private var isTrackingDrag = false
+    private var didDrag = false
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     private func value(for windowPoint: NSPoint) -> Double {
         let local = convert(windowPoint, from: nil)
@@ -42,26 +53,41 @@ private final class JumpSlider: NSSlider {
 
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
+        let eventLagMs = (ProcessInfo.processInfo.systemUptime - event.timestamp) * 1000
+        logger.debug("slider mouseDown lag=\(eventLagMs, format: .fixed(precision: 1)) ms")
+
+        isTrackingDrag = true
+        didDrag = false
         let startValue = value(for: event.locationInWindow)
         doubleValue = startValue
+        needsDisplay = true
         onDragBegan?(startValue)
-
-        var didDrag = false
-        var latestValue = startValue
-
-        while let nextEvent = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
-            latestValue = value(for: nextEvent.locationInWindow)
-            doubleValue = latestValue
-            if nextEvent.type == .leftMouseDragged {
-                didDrag = true
-                onDragChanged?(latestValue)
-            } else if nextEvent.type == .leftMouseUp {
-                break
-            }
-        }
-
-        onDragEnded?(latestValue, didDrag)
     }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isTrackingDrag else { return }
+        didDrag = true
+        let currentValue = value(for: event.locationInWindow)
+        doubleValue = currentValue
+        needsDisplay = true
+        onDragChanged?(currentValue)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isTrackingDrag else { return }
+        let endValue = value(for: event.locationInWindow)
+        let dragged = didDrag
+        isTrackingDrag = false
+        didDrag = false
+        doubleValue = endValue
+        needsDisplay = true
+        onDragEnded?(endValue, dragged)
+    }
+}
+
+private final class HUDVisualEffectView: NSVisualEffectView {
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
 /// Dedicated layer-backed NSView hosting our MetalLayer so AppKit controls
@@ -101,6 +127,8 @@ private final class VideoCanvasView: NSView {
         super.viewDidMoveToWindow()
         updateDrawableSize()
     }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseUp(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
@@ -222,6 +250,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
     private var isSeekInFlight: Bool = false
     private var hudHideTimer: Timer?
     private var pendingPreviewCompletion: ((Error?) -> Void)?
+    private var ancestorRecognizers: [NSGestureRecognizer] = []
 
     override func loadView() {
         let initialSize = CGSize(width: 854, height: 480)
@@ -265,11 +294,48 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
         self.view = rootView
     }
 
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        configureAncestorRecognizers()
+    }
+
     override func viewDidDisappear() {
         super.viewDidDisappear()
+        setAncestorRecognizersEnabled(true)
         hudHideTimer?.invalidate()
         hudHideTimer = nil
         player?.setPaused(true)
+    }
+
+    private func configureAncestorRecognizers() {
+        var found: [NSGestureRecognizer] = []
+        var current = view.superview
+        while let ancestor = current {
+            for recognizer in ancestor.gestureRecognizers {
+                if recognizer.delaysPrimaryMouseButtonEvents {
+                    recognizer.delaysPrimaryMouseButtonEvents = false
+                }
+                found.append(recognizer)
+            }
+            current = ancestor.superview
+        }
+        ancestorRecognizers = found
+    }
+
+    private func setAncestorRecognizersEnabled(_ enabled: Bool) {
+        if ancestorRecognizers.isEmpty {
+            configureAncestorRecognizers()
+        }
+        for recognizer in ancestorRecognizers {
+            recognizer.isEnabled = enabled
+        }
+    }
+
+    private func cancelAncestorRecognizers() {
+        setAncestorRecognizersEnabled(false)
+        DispatchQueue.main.async { [weak self] in
+            self?.setAncestorRecognizersEnabled(true)
+        }
     }
 
     deinit {
@@ -352,7 +418,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
     // MARK: - HUD construction
 
     private func makeHUDView() -> NSVisualEffectView {
-        let container = NSVisualEffectView()
+        let container = HUDVisualEffectView()
         container.translatesAutoresizingMaskIntoConstraints = false
         container.material = .hudWindow
         container.blendingMode = .withinWindow
@@ -394,6 +460,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
         volumeSlider.translatesAutoresizingMaskIntoConstraints = false
         volumeSlider.onDragBegan = { [weak self] val in
             self?.isAdjustingVolume = true
+            self?.setAncestorRecognizersEnabled(false)
             self?.hudHideTimer?.invalidate()
             self?.applyVolumeChange(val)
         }
@@ -404,6 +471,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
             guard let self else { return }
             self.applyVolumeChange(val)
             self.isAdjustingVolume = false
+            self.setAncestorRecognizersEnabled(true)
             self.persistAudioPrefs()
             self.showHUDAndScheduleHide()
         }
@@ -470,11 +538,13 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
     // MARK: - Actions
 
     @objc private func playPauseClicked() {
+        cancelAncestorRecognizers()
         player?.togglePause()
         showHUDAndScheduleHide()
     }
 
     @objc private func muteClicked() {
+        cancelAncestorRecognizers()
         if isMuted || currentVolume <= 0 {
             let restored = lastNonZeroVolume > 0 ? lastNonZeroVolume : Prefs.defaultVolume
             currentVolume = restored
@@ -523,6 +593,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
     private func handleScrubBegan(_ target: Double) {
         guard duration > 0 else { return }
         isScrubbing = true
+        setAncestorRecognizersEnabled(false)
         hudHideTimer?.invalidate()
         currentTimeLabel.stringValue = formatTime(target)
         dispatchSeek(to: target, exact: duration < 15)
@@ -538,6 +609,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
     }
 
     private func handleScrubEnded(_ target: Double, didDrag: Bool) {
+        setAncestorRecognizersEnabled(true)
         guard duration > 0 else {
             isScrubbing = false
             return
