@@ -1,4 +1,7 @@
 import AppKit
+import Libavcodec
+import Libavformat
+import Libavutil
 import os.log
 import QuartzCore
 import QuickLookUI
@@ -90,42 +93,57 @@ private final class HUDVisualEffectView: NSVisualEffectView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
-/// Dedicated layer-backed NSView hosting our MetalLayer so AppKit controls
-/// overlay cleanly on top without colliding with MoltenVK presentation.
+/// Dedicated layer-backed NSView hosting our MetalLayer as a sublayer.
+/// Keeps `metalLayer.bounds`, `contentsScale`, and `drawableSize` locked to the
+/// surface dimensions configured before `loadfile`, and scales/centers the layer
+/// via `CATransform3D` + `position` on window resize. Because MoltenVK derives
+/// its swapchain extent from `layer.bounds * layer.contentsScale` while
+/// `context_moltenvk.m` only updates mpv's viewport during `reconfig`, keeping
+/// `bounds` fixed prevents MoltenVK from recreating the swapchain at a size
+/// mpv doesn't know about.
 private final class VideoCanvasView: NSView {
     let metalLayer = MetalLayer()
     var onClick: (() -> Void)?
 
+    private let surfaceScale: CGFloat = NSScreen.main?.backingScaleFactor ?? 2.0
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layerContentsRedrawPolicy = .duringViewResize
+        layer?.backgroundColor = NSColor.black.cgColor
+        layer?.masksToBounds = true
+
+        metalLayer.framebufferOnly = true
+        metalLayer.backgroundColor = NSColor.black.cgColor
+        metalLayer.contentsGravity = .resize
+        metalLayer.contentsScale = surfaceScale
+        metalLayer.actions = [
+            "bounds": NSNull(),
+            "position": NSNull(),
+            "frame": NSNull(),
+            "transform": NSNull(),
+        ]
+        layer?.addSublayer(metalLayer)
+        setSurfaceSize(CGSize(width: 1920, height: 1080))
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
     }
 
-    override func makeBackingLayer() -> CALayer {
-        metalLayer.framebufferOnly = true
-        metalLayer.backgroundColor = NSColor.black.cgColor
-        metalLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
-        return metalLayer
-    }
-
     override func layout() {
         super.layout()
-        updateDrawableSize()
+        updateLayerTransform()
     }
 
-    override func viewDidChangeBackingProperties() {
-        super.viewDidChangeBackingProperties()
-        updateDrawableSize()
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        updateLayerTransform()
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        updateDrawableSize()
+        updateLayerTransform()
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -137,14 +155,36 @@ private final class VideoCanvasView: NSView {
         }
     }
 
-    func updateDrawableSize() {
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        metalLayer.contentsScale = scale
-        metalLayer.frame = bounds
-        let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
-        if size.width > 1 && size.height > 1 {
-            metalLayer.drawableSize = size
-        }
+    /// Scales and centers `metalLayer` to aspect-fit `bounds` without changing
+    /// `metalLayer.bounds` or `drawableSize`.
+    func updateLayerTransform() {
+        let layerSize = metalLayer.bounds.size
+        guard layerSize.width > 0, layerSize.height > 0,
+              bounds.width > 0, bounds.height > 0 else { return }
+
+        let fitScale = min(bounds.width / layerSize.width, bounds.height / layerSize.height)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        metalLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        metalLayer.transform = CATransform3DMakeScale(fitScale, fitScale, 1)
+        CATransaction.commit()
+    }
+
+    /// Sets the Metal swapchain backing resolution before mpv configures the VO.
+    func setSurfaceSize(_ pixelSize: CGSize) {
+        guard pixelSize.width > 1, pixelSize.height > 1 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        metalLayer.contentsScale = surfaceScale
+        metalLayer.bounds = CGRect(
+            x: 0,
+            y: 0,
+            width: pixelSize.width / surfaceScale,
+            height: pixelSize.height / surfaceScale
+        )
+        metalLayer.drawableSize = pixelSize
+        CATransaction.commit()
+        updateLayerTransform()
     }
 }
 
@@ -221,6 +261,96 @@ private func fittedPreviewSize(for videoSize: CGSize) -> CGSize {
     }
 
     return CGSize(width: width.rounded(), height: height.rounded())
+}
+
+/// Probes the video stream's display dimensions (including SAR and rotation)
+/// directly from the container header using Libavformat so we can size the
+/// Metal swapchain to the exact video aspect ratio before mpv configures its VO.
+private func probeVideoDisplaySize(at url: URL) -> CGSize? {
+    guard url.isFileURL else { return nil }
+    var formatCtx: UnsafeMutablePointer<AVFormatContext>?
+    guard avformat_open_input(&formatCtx, url.path, nil, nil) == 0, let ctx = formatCtx else {
+        return nil
+    }
+    defer { avformat_close_input(&formatCtx) }
+
+    func findVideoStream() -> UnsafeMutablePointer<AVStream>? {
+        let count = Int(ctx.pointee.nb_streams)
+        guard let streams = ctx.pointee.streams else { return nil }
+        for i in 0..<count {
+            guard let stream = streams[i], let codecpar = stream.pointee.codecpar else { continue }
+            if codecpar.pointee.codec_type == AVMEDIA_TYPE_VIDEO,
+               (stream.pointee.disposition & AV_DISPOSITION_ATTACHED_PIC) == 0
+            {
+                return stream
+            }
+        }
+        return nil
+    }
+
+    var videoStream = findVideoStream()
+    if videoStream == nil ||
+        (videoStream?.pointee.codecpar?.pointee.width ?? 0) <= 0 ||
+        (videoStream?.pointee.codecpar?.pointee.height ?? 0) <= 0
+    {
+        if avformat_find_stream_info(ctx, nil) >= 0 {
+            videoStream = findVideoStream()
+        }
+    }
+
+    guard let stream = videoStream, let codecpar = stream.pointee.codecpar else { return nil }
+    var width = Double(codecpar.pointee.width)
+    var height = Double(codecpar.pointee.height)
+    guard width > 0, height > 0 else { return nil }
+
+    let sar = av_guess_sample_aspect_ratio(ctx, stream, nil)
+    if sar.num > 0 && sar.den > 0 && sar.num != sar.den {
+        width *= Double(sar.num) / Double(sar.den)
+    }
+
+    if let sideData = av_packet_side_data_get(
+        codecpar.pointee.coded_side_data,
+        codecpar.pointee.nb_coded_side_data,
+        AV_PKT_DATA_DISPLAYMATRIX
+    ), let data = sideData.pointee.data {
+        let matrix = data.withMemoryRebound(to: Int32.self, capacity: 9) { $0 }
+        let rotation = av_display_rotation_get(matrix)
+        if rotation.isFinite {
+            let normalized = abs(Int(rotation.rounded())) % 180
+            if normalized >= 45 && normalized <= 135 {
+                swap(&width, &height)
+            }
+        }
+    }
+
+    return CGSize(width: width, height: height)
+}
+
+/// Computes a crisp Metal backing resolution matching `videoSize`'s aspect ratio
+/// so mpv renders edge-to-edge without baked-in letterbox/pillarbox bars and
+/// CoreAnimation can smoothly scale the layer to any window size.
+private func optimalSurfaceSize(for videoSize: CGSize?) -> CGSize {
+    let base = (videoSize != nil && videoSize!.width > 0 && videoSize!.height > 0)
+        ? videoSize!
+        : CGSize(width: 1920, height: 1080)
+
+    let screen = NSScreen.main
+    let screenScale = screen?.backingScaleFactor ?? 2.0
+    let screenMaxDim = max(
+        (screen?.frame.width ?? 1440) * screenScale,
+        (screen?.frame.height ?? 900) * screenScale
+    )
+    let maxLongEdge = max(min(screenMaxDim, 3840), 2560)
+    let minLongEdge: CGFloat = 1280
+
+    let longEdge = max(base.width, base.height)
+    let targetLongEdge = min(max(longEdge, minLongEdge), maxLongEdge)
+    let scale = targetLongEdge / longEdge
+
+    return CGSize(
+        width: max((base.width * scale).rounded(), 2),
+        height: max((base.height * scale).rounded(), 2)
+    )
 }
 
 @objc(PreviewViewController)
@@ -354,7 +484,12 @@ final class PreviewViewController: NSViewController, QLPreviewingController, MPV
 
             self.finishPendingPreview()
             _ = self.view // triggers loadView() if needed
-            self.videoView.updateDrawableSize()
+
+            let probedSize = probeVideoDisplaySize(at: url)
+            if let probedSize {
+                self.preferredContentSize = fittedPreviewSize(for: probedSize)
+            }
+            self.videoView.setSurfaceSize(optimalSurfaceSize(for: probedSize))
 
             let savedVolume = Prefs.volume
             let savedMuted = Prefs.muted
