@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>dev.abdus.quicklookvideo.VideoQL</string>
+	<key>CFBundleName</key>
+	<string>VideoQL</string>
+	<key>CFBundleExecutable</key>
+	<string>VideoQL</string>
+	<key>CFBundlePackageType</key>
+	<string>XPC!</string>
+	<key>CFBundleShortVersionString</key>
+	<string>VERSION_PLACEHOLDER</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>12.0</string>
+	<key>NSExtension</key>
+	<dict>
+		<key>NSExtensionPointIdentifier</key>
+		<string>com.apple.quicklook.preview</string>
+		<key>NSExtensionPrincipalClass</key>
+		<string>PreviewViewController</string>
+		<key>NSExtensionAttributes</key>
+		<dict>
+			<key>QLSupportedContentTypes</key>
+			<array>
+				<string>org.matroska.mkv</string>
+				<string>io.iina.mkv</string>
+				<string>com.colliderli.iina.mkv</string>
+				<string>org.videolan.mkv</string>
+				<string>org.webmproject.webm</string>
+				<string>public.avi</string>
+				<string>com.adobe.flash.video</string>
+				<string>com.microsoft.windows-media-wmv</string>
+				<string>com.microsoft.advanced-systems-format</string>
+				<string>public.mpeg-2-transport-stream</string>
+				<string>public.avchd-mpeg-2-transport-stream</string>
+				<string>public.mpeg</string>
+				<string>public.mpeg-2-video</string>
+				<string>org.xiph.ogv</string>
+				<string>com.real.realmedia-vbr</string>
+				<string>io.iina.vob</string>
+				<string>org.smpte.mxf</string>
+				<string>io.iina.divx</string>
+				<string>public.3gpp</string>
+				<string>public.3gpp2</string>
+				<string>public.movie</string>
+			</array>
+			<key>QLIsDataBasedPreview</key>
+			<false/>
+		</dict>
+	</dict>
+</dict>
+</plist>
